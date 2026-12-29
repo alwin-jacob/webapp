@@ -1,3 +1,4 @@
+/* global process */
 import { fetchAuthSession } from "aws-amplify/auth";
 import axios from "axios";
 
@@ -46,22 +47,27 @@ api.interceptors.response.use(
       error.response.status === 401 &&
       !originalRequest._retry
     ) {
+      originalRequest._retry = true;
       if (isRefreshing) {
         return new Promise((resolve, reject) => {
           failedRequestqueue.push({ resolve, reject });
-        })
-          .then((token) => {
+        }).then(
+          (token) => {
             originalRequest.headers.Authorization = `${token}`;
             return api.request(originalRequest);
-          })
-          .catch((err) => Promise.reject(error));
+          },
+          // Only a failed refresh should return the original 401. Preserve
+          // the retried response (for example, a 503 with AI_BUSY).
+          () => Promise.reject(error),
+        );
       }
 
-      originalRequest._retry = true;
       isRefreshing = true;
       try {
         const newToken = await getToken();
         if (!newToken) {
+          failedRequestqueue.forEach((p) => p.reject(error));
+          failedRequestqueue = [];
           console.log("Error refreshing token. Logging Out..");
           window.location.href = "/login";
           return Promise.reject(error);
