@@ -1,0 +1,71 @@
+{
+  "my": {
+    "statusCode": 200,
+    "headers": {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*"
+    },
+    "body": {
+      "answer": "Example response",
+      "source": "database"
+    }
+  },
+  "all": {
+    "statusCode": 200,
+    "headers": {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*"
+    },
+    "body": {
+      "answer": "Example response",
+      "source": "database"
+    }
+  },
+  "busy": {
+    "statusCode": 503,
+    "headers": {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*"
+    },
+    "body": {
+      "error": "AI service is busy",
+      "code": "AI_BUSY",
+      "retryable": true,
+      "retry_after_seconds": 15
+    }
+  },
+  "missing": {
+    "statusCode": 404,
+    "headers": {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*"
+    },
+    "body": {
+      "error": "No request found for the given user_id and req_id"
+    }
+  },
+  "store": {
+    "statusCode": 503,
+    "headers": {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*"
+    },
+    "body": {
+      "error": "Request store is unavailable, please retry",
+      "code": "REQUEST_STORE_UNAVAILABLE",
+      "retryable": true,
+      "message": "We could not load the details of this request just now, so there is nothing to summarise yet. Your request itself is safe and unchanged. Please try again in a few minutes."
+    }
+  },
+  "empty": {
+    "statusCode": 502,
+    "headers": {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*"
+    },
+    "body": {
+      "error": "Answer generation returned no content",
+      "code": "ANSWER_EMPTY"
+    }
+  }
+}
