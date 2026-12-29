@@ -7,6 +7,7 @@ import {
   act,
 } from "@testing-library/react";
 import MoreInfoChatModal from "./MoreInfoChatModal";
+import { allowanceKey, isCoolingDown, loadAllowance } from "./chatAllowance";
 
 jest.mock("react-redux", () => ({
   useSelector: jest.fn((fn) =>
@@ -28,9 +29,13 @@ jest.mock("../../i18n/i18n", () => ({
   language: "en",
 }));
 
-jest.mock("react-markdown", () => (props) => (
-  <div data-testid="markdown">{props.children}</div>
-));
+jest.mock("react-markdown", () => {
+  function MarkdownMock({ children }) {
+    return <div data-testid="markdown">{children}</div>;
+  }
+  MarkdownMock.propTypes = { children: require("prop-types").node };
+  return MarkdownMock;
+});
 
 // jsdom doesn't implement scrollIntoView
 Element.prototype.scrollIntoView = jest.fn();
@@ -47,6 +52,8 @@ const mockRequestData = {
 };
 
 const mockOnClose = jest.fn();
+const viewer = "SID-LOGGED-IN-001";
+const keyForViewer = allowanceKey(mockRequestData, viewer);
 
 const PLACEHOLDER = "Ask a follow-up question… (max 250 characters)";
 
@@ -181,6 +188,8 @@ describe("MoreInfoChatModal", () => {
         screen.getByText("An error occurred. We can not fetch the answer."),
       ).toBeInTheDocument();
     });
+    expect(screen.getByTitle("5 questions remaining")).toBeInTheDocument();
+    expect(isCoolingDown(mockRequestData, viewer)).toBe(false);
   });
 
   it("shows an error message when the API returns no answer", async () => {
@@ -196,6 +205,8 @@ describe("MoreInfoChatModal", () => {
         screen.getByText("An error occurred. We can not fetch the answer."),
       ).toBeInTheDocument();
     });
+    expect(screen.getByTitle("5 questions remaining")).toBeInTheDocument();
+    expect(isCoolingDown(mockRequestData, viewer)).toBe(false);
   });
 
   it("uses creatorId as user_id when present (All Requests)", async () => {
@@ -245,6 +256,11 @@ describe("MoreInfoChatModal", () => {
       screen.getByPlaceholderText("No questions remaining"),
     ).toBeDisabled();
     expect(screen.getByText("No questions remaining.")).toBeInTheDocument();
+    const end = loadAllowance(keyForViewer).expiresAt;
+    expect(end).toBeGreaterThan(Date.now());
+    expect(isCoolingDown(mockRequestData, viewer)).toBe(true);
+    fireEvent.click(screen.getByLabelText("Close"));
+    expect(loadAllowance(keyForViewer).expiresAt).toBe(end);
   });
 
   it("does not store cooldown when modal is closed without asking a question", () => {
@@ -255,33 +271,70 @@ describe("MoreInfoChatModal", () => {
     expect(mockOnClose).toHaveBeenCalled();
   });
 
-  it("stores cooldown when modal is closed after asking a question", async () => {
-    moreInformationChat.mockResolvedValue({
-      body: { answer: "You need an ID." },
+  it("restores the balance after closing early and receiving a new first answer", async () => {
+    moreInformationChat.mockResolvedValue({ body: { answer: "One" } });
+    const { unmount } = renderModal();
+    fireEvent.change(screen.getByPlaceholderText(PLACEHOLDER), {
+      target: { value: "First question" },
     });
-
-    renderModal();
-
-    const input = screen.getByPlaceholderText(PLACEHOLDER);
-
-    fireEvent.change(input, {
-      target: { value: "What documents do I need?" },
-    });
-
     fireEvent.click(screen.getByText("Send"));
-
-    await waitFor(() => {
-      expect(screen.getByTitle("4 questions remaining")).toBeInTheDocument();
-    });
-
+    expect(await screen.findByText("One")).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText("Close"));
-
-    const key = `moreInfoCooldown_${mockRequestData.requestId}`;
-    const stored = JSON.parse(localStorage.getItem(key));
-
-    expect(stored).toHaveProperty("expiresAt");
-    expect(stored.expiresAt).toBeGreaterThan(Date.now());
     expect(mockOnClose).toHaveBeenCalled();
+    expect(isCoolingDown(mockRequestData, viewer)).toBe(false);
+    unmount();
+
+    const { rerender } = renderModal({ initialResponse: "" });
+    expect(screen.getByTitle("4 questions remaining")).toBeInTheDocument();
+    rerender(
+      <MoreInfoChatModal
+        show
+        onClose={mockOnClose}
+        requestData={mockRequestData}
+        initialResponse="New first answer"
+      />,
+    );
+    expect(screen.getByTitle("4 questions remaining")).toBeInTheDocument();
+    expect(screen.getByText("New first answer")).toBeInTheDocument();
+  });
+
+  it("keeps busy replies out of the counter and the next prompt", async () => {
+    moreInformationChat
+      .mockResolvedValueOnce({ statusCode: 503, body: { code: "AI_BUSY" } })
+      .mockResolvedValueOnce({ body: { answer: "Retry worked" } });
+    renderModal();
+    const input = screen.getByPlaceholderText(PLACEHOLDER);
+    fireEvent.change(input, { target: { value: "Question" } });
+    fireEvent.click(screen.getByText("Send"));
+    expect(await screen.findByText(/AI is busy/)).toBeInTheDocument();
+    expect(screen.getByTitle("5 questions remaining")).toBeInTheDocument();
+    expect(input).toHaveValue("Question");
+    fireEvent.click(screen.getByText("Send"));
+    expect(await screen.findByText("Retry worked")).toBeInTheDocument();
+    expect(screen.getByTitle("4 questions remaining")).toBeInTheDocument();
+    expect(moreInformationChat.mock.calls[1][0].conversation_history).toEqual([
+      { role: "assistant", content: "Here are some resources for you." },
+      { role: "user", content: "Question" },
+    ]);
+  });
+
+  it("ignores a late reply after the modal closes", async () => {
+    let finish;
+    moreInformationChat.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    renderModal();
+    fireEvent.change(screen.getByPlaceholderText(PLACEHOLDER), {
+      target: { value: "Pending" },
+    });
+    fireEvent.click(screen.getByText("Send"));
+    fireEvent.click(screen.getByLabelText("Close"));
+    await act(async () => finish({ body: { answer: "Late" } }));
+    expect(screen.queryByText("Late")).not.toBeInTheDocument();
+    expect(loadAllowance(keyForViewer).remaining).toBe(5);
   });
 
   it("shows Thinking… spinner and disables input while initial response is loading", () => {
@@ -424,5 +477,93 @@ describe("MoreInfoChatModal", () => {
         }),
       );
     });
+  });
+});
+
+describe("follow-up coordination", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    moreInformationChat.mockReset();
+  });
+
+  afterEach(() => {
+    delete navigator.locks;
+  });
+
+  it("keeps the draft when another tab is sending and observes the other tab's cooldown", async () => {
+    navigator.locks = { request: jest.fn((_key, _opts, cb) => cb(null)) };
+    renderModal();
+    const input = screen.getByPlaceholderText(PLACEHOLDER);
+    fireEvent.change(input, { target: { value: "Keep this question" } });
+    fireEvent.click(screen.getByText("Send"));
+    expect(await screen.findByText(/another tab/)).toBeInTheDocument();
+    expect(input).toHaveValue("Keep this question");
+    expect(moreInformationChat).not.toHaveBeenCalled();
+    expect(navigator.locks.request).toHaveBeenCalledWith(
+      keyForViewer,
+      { ifAvailable: true },
+      expect.any(Function),
+    );
+    const state = JSON.stringify({
+      remaining: 0,
+      expiresAt: Date.now() + 1800000,
+    });
+    localStorage.setItem(keyForViewer, state);
+    fireEvent(
+      window,
+      new StorageEvent("storage", { key: keyForViewer, newValue: state }),
+    );
+    expect(screen.getByTitle("0 questions remaining")).toBeInTheDocument();
+    expect(input).toBeDisabled();
+  });
+
+  it("releases a pending lock when the modal closes, without charging a late answer", async () => {
+    let done;
+    let released = false;
+    navigator.locks = {
+      request: async (_key, _opts, cb) => {
+        await cb({ name: keyForViewer });
+        released = true;
+      },
+    };
+    moreInformationChat.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          done = resolve;
+        }),
+    );
+    renderModal();
+    fireEvent.change(screen.getByPlaceholderText(PLACEHOLDER), {
+      target: { value: "Hold" },
+    });
+    fireEvent.click(screen.getByText("Send"));
+    expect(released).toBe(false);
+    await act(async () => fireEvent.click(screen.getByLabelText("Close")));
+    expect(released).toBe(true);
+    await act(async () => done({ body: { answer: "Too late" } }));
+    expect(loadAllowance(keyForViewer).remaining).toBe(5);
+  });
+
+  it("does not start the cooldown for a failed fifth question", async () => {
+    localStorage.setItem(
+      keyForViewer,
+      JSON.stringify({ remaining: 1, expiresAt: null }),
+    );
+    moreInformationChat
+      .mockResolvedValueOnce({ body: { answer: "  " } })
+      .mockResolvedValueOnce({ body: { answer: "Fifth reply" } });
+    renderModal();
+    fireEvent.change(screen.getByPlaceholderText(PLACEHOLDER), {
+      target: { value: "Fifth" },
+    });
+    fireEvent.click(screen.getByText("Send"));
+    await screen.findByText(/can not fetch/);
+    expect(loadAllowance(keyForViewer)).toEqual({
+      remaining: 1,
+      expiresAt: null,
+    });
+    fireEvent.click(screen.getByText("Send"));
+    await screen.findByText("Fifth reply");
+    expect(isCoolingDown(mockRequestData, viewer)).toBe(true);
   });
 });

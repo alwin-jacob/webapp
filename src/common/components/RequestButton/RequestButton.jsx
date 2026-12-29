@@ -1,4 +1,5 @@
-import React, { useState } from "react";
+import PropTypes from "prop-types";
+import { useRef, useState } from "react";
 import { FaInfoCircle } from "react-icons/fa";
 import { FaPeopleGroup } from "react-icons/fa6";
 import { MdContactPhone } from "react-icons/md";
@@ -6,41 +7,10 @@ import { IoMdInformationCircle } from "react-icons/io";
 import { useNavigate } from "react-router-dom";
 import Modal from "../Modal/Modal";
 import { useSelector } from "react-redux";
-import {
-  getEmergencyContactInfo,
-  moreInformationChat,
-} from "../../../services/requestServices";
+import { getEmergencyContactInfo } from "../../../services/requestServices";
+import { isCoolingDown } from "../MoreInfoChatModal/chatAllowance";
+import { buildPayload, fetchChatReply } from "../MoreInfoChatModal/chatReply";
 import MoreInfoChatModal from "../MoreInfoChatModal/MoreInfoChatModal";
-
-const COOLDOWN_MS = 30 * 60 * 1000;
-
-const getCooldownKey = (data) =>
-  `moreInfoCooldown_${
-    data?.requestId || data?.req_id || data?.id || data?.subject || "default"
-  }`;
-
-const isCoolingDown = (data) => {
-  const raw = localStorage.getItem(getCooldownKey(data));
-  if (!raw) return false;
-  const { expiresAt } = JSON.parse(raw);
-  if (Date.now() < expiresAt) return true;
-  localStorage.removeItem(getCooldownKey(data)); // expired, clean up
-  return false;
-};
-
-const buildPayload = (requestData, loggedInUserId) => ({
-  user_id:
-    requestData?.creatorId ||
-    requestData?.creator_id ||
-    requestData?.requesterId ||
-    requestData?.requester_id ||
-    requestData?.userId ||
-    requestData?.user_id ||
-    loggedInUserId,
-  req_id: requestData?.requestId || requestData?.req_id || requestData?.id,
-});
-
-const API_ERROR_MESSAGE = "An error occurred. We can not fetch the answer.";
 
 const RequestButton = ({
   link,
@@ -55,7 +25,8 @@ const RequestButton = ({
   const [showModal, setShowModal] = useState(false);
   const [showCooldownDialog, setShowCooldownDialog] = useState(false);
   const [responseContent, setResponseContent] = useState(null);
-  const [initialResponse, setInitialResponse] = useState("");
+  const [initialReply, setInitialReply] = useState(null);
+  const opening = useRef(0);
   const [isInitialLoading, setIsInitialLoading] = useState(false);
   const navigate = useNavigate();
   const { user } = useSelector((state) => state.auth);
@@ -84,27 +55,23 @@ const RequestButton = ({
         }
 
         // More Information flow — check cooldown first
-        if (isCoolingDown(requestData)) {
+        if (isCoolingDown(requestData, user?.userDbId || user?.userId)) {
           setShowCooldownDialog(true);
           return;
         }
 
-        setInitialResponse("");
+        const current = ++opening.current;
+        setInitialReply(null);
         setIsInitialLoading(true);
         setShowModal(true);
-        try {
-          const aiReply = await moreInformationChat({
-            ...buildPayload(requestData, user?.userDbId),
-            conversation_history: [],
-          });
-          const answer = aiReply?.body?.answer;
-          setInitialResponse(answer ? answer : API_ERROR_MESSAGE);
-        } catch (error) {
-          console.error("Error fetching data:", error);
-          setInitialResponse(API_ERROR_MESSAGE);
-        } finally {
-          setIsInitialLoading(false);
-        }
+        const reply = await fetchChatReply({
+          ...buildPayload(requestData, user?.userDbId),
+          conversation_history: [],
+        });
+        // Closing and reopening can leave the previous request in flight.
+        if (current !== opening.current) return;
+        setInitialReply(reply);
+        setIsInitialLoading(false);
       } catch (error) {
         console.error("Error fetching data:", error);
         setResponseContent(
@@ -118,6 +85,7 @@ const RequestButton = ({
   };
 
   const handleChatClose = () => {
+    opening.current += 1;
     setShowModal(false);
   };
 
@@ -160,7 +128,9 @@ const RequestButton = ({
           show={showModal}
           onClose={handleChatClose}
           requestData={requestData}
-          initialResponse={initialResponse}
+          initialResponse={initialReply?.message ?? ""}
+          initialFailed={initialReply?.ok === false}
+          onRetryInitial={handleClick}
           isInitialLoading={isInitialLoading}
         />
       )}
@@ -176,13 +146,24 @@ const RequestButton = ({
         >
           <IoMdInformationCircle size={22} className="shrink-0" />
           <span>
-            You have reached the question limit. Please try again after 30
-            minutes.
+            You have reached the question limit. Please try again when the
+            30-minute cooldown ends.
           </span>
         </div>
       </Modal>
     </>
   );
+};
+
+RequestButton.propTypes = {
+  link: PropTypes.string,
+  text: PropTypes.string,
+  isInfoRequest: PropTypes.bool,
+  customStyle: PropTypes.string,
+  icon: PropTypes.string,
+  requestData: PropTypes.object,
+  navigationState: PropTypes.object,
+  onClick: PropTypes.func,
 };
 
 export default RequestButton;

@@ -1,33 +1,23 @@
-import React, { useState, useRef, useEffect } from "react";
+import PropTypes from "prop-types";
+import { useState, useRef, useEffect } from "react";
 import Markdown from "react-markdown";
 import { IoMdInformationCircle } from "react-icons/io";
-import { moreInformationChat } from "../../../services/requestServices";
+import { buildPayload, fetchChatReply } from "./chatReply";
+import {
+  allowanceKey,
+  countReply,
+  loadAllowance,
+  withQuestionLock,
+} from "./chatAllowance";
 import i18n from "../../i18n/i18n";
 import { useTranslation } from "react-i18next";
 import { useSelector } from "react-redux";
-
-const MAX_QUESTIONS = 5;
 
 // TODO: replace stub with real API when endpoint is provided
 async function translateText(text /*, targetLang */) {
   // return await translationService.translate(text, targetLang);
   return text; // passthrough until endpoint available
 }
-
-// TODO: replace hardcoded defaults with dynamic user_id and req_id
-const buildPayload = (requestData, loggedInUserId) => ({
-  user_id:
-    requestData?.creatorId ||
-    requestData?.creator_id ||
-    requestData?.requesterId ||
-    requestData?.requester_id ||
-    requestData?.userId ||
-    requestData?.user_id ||
-    loggedInUserId,
-  req_id: requestData?.requestId || requestData?.req_id || requestData?.id,
-});
-
-const API_ERROR_MESSAGE = "An error occurred. We can not fetch the answer.";
 
 const counterColorClass = (remaining) => {
   if (remaining >= 3) return "bg-green-500";
@@ -41,10 +31,13 @@ const MoreInfoChatModal = ({
   onClose,
   requestData,
   initialResponse,
+  initialFailed = false,
+  onRetryInitial,
   isInitialLoading = false,
 }) => {
   const [messages, setMessages] = useState([]);
-  const [remaining, setRemaining] = useState(MAX_QUESTIONS);
+  const [error, setError] = useState("");
+  const pending = useRef(null);
   const [inputText, setInputText] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const chatEndRef = useRef(null);
@@ -53,22 +46,51 @@ const MoreInfoChatModal = ({
   const { t } = useTranslation();
   const { user } = useSelector((state) => state.auth);
 
-  // Reset chat state on open; seed initial AI message once it arrives.
+  const key = allowanceKey(requestData, user?.userDbId || user?.userId);
+  const [allowance, setAllowance] = useState(() => loadAllowance(key));
+  const { remaining, expiresAt } = allowance;
+
+  // The first answer is free. Receiving it must not reset the balance.
   useEffect(() => {
-    if (show) {
-      setMessages(
-        initialResponse
-          ? [{ role: "assistant", content: initialResponse }]
-          : [],
-      );
-      setRemaining(MAX_QUESTIONS);
-      setInputText("");
-    }
-  }, [show, initialResponse]);
+    if (!show) return;
+    setAllowance(loadAllowance(key));
+    setIsLoading(false);
+    setInputText("");
+    const updateBalance = (event) => {
+      if (key && (event.key === key || event.key === null)) {
+        setAllowance(loadAllowance(key));
+      }
+    };
+    window.addEventListener("storage", updateBalance);
+    return () => {
+      window.removeEventListener("storage", updateBalance);
+      pending.current?.abort();
+      pending.current = null;
+    };
+  }, [show, key]);
+
+  useEffect(() => {
+    if (!show) return;
+    setError(initialFailed ? initialResponse : "");
+    setMessages(
+      initialResponse && !initialFailed
+        ? [{ role: "assistant", content: initialResponse }]
+        : [],
+    );
+  }, [show, key, initialResponse, initialFailed]);
+
+  useEffect(() => {
+    if (!show || !expiresAt) return;
+    const timer = setTimeout(
+      () => setAllowance(loadAllowance(key)),
+      Math.max(0, expiresAt - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [key, show, expiresAt]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, isLoading, isInitialLoading]);
+  }, [messages, error, isLoading, isInitialLoading]);
 
   // Focus management: save the trigger, trap Tab inside the dialog, close on
   // Escape, and restore focus to the trigger when the modal closes.
@@ -137,69 +159,71 @@ const MoreInfoChatModal = ({
 
   const handleSend = async () => {
     const trimmed = inputText.trim();
-    if (!trimmed || remaining <= 0 || isLoading) return;
-
-    // Translate user input to English before sending
-    const toSend = needsTranslation
-      ? await translateText(trimmed, "en")
-      : trimmed;
-
-    const userMessage = { role: "user", content: trimmed };
-    const nextMessages = [...messages, userMessage];
-    setMessages(nextMessages);
-    setInputText("");
+    if (!trimmed || !remaining || pending.current || isInitialLoading) return;
+    const turn = new AbortController();
+    pending.current = turn;
+    setError("");
     setIsLoading(true);
 
-    try {
-      const payload = {
+    const send = async (available) => {
+      if (turn.signal.aborted) return;
+      const balance = key ? loadAllowance(key) : allowance;
+      setAllowance(balance);
+      if (!balance.remaining) return;
+      if (!available) {
+        setError(
+          "A reply is pending in another tab. Try again when it finishes.",
+        );
+        return;
+      }
+      const nextMessages = [...messages, { role: "user", content: trimmed }];
+      setMessages(nextMessages);
+      setInputText("");
+      const reply = await fetchChatReply({
         ...buildPayload(requestData, user?.userDbId),
         conversation_history: nextMessages,
-      };
-      const rawReply = await moreInformationChat(payload);
-      const answer = rawReply?.body?.answer;
-      const aiReply = answer ? answer : API_ERROR_MESSAGE;
-      const localizedReply =
-        needsTranslation && answer
-          ? await translateText(aiReply, i18n.language)
-          : aiReply;
+      });
+      if (pending.current !== turn) return;
+      if (!reply.ok) {
+        // Keep failed turns and UI error messages out of the next prompt.
+        setMessages(messages);
+        setInputText(trimmed);
+        setError(reply.message);
+        return;
+      }
 
-      setMessages((prev) => [
-        ...prev,
-        { role: "assistant", content: localizedReply },
-      ]);
+      let content = reply.message;
+      if (needsTranslation) {
+        try {
+          content = (await translateText(content, i18n.language)) || content;
+        } catch {
+          // The original answer is still usable.
+        }
+      }
+      if (pending.current !== turn) return;
+      setMessages([...nextMessages, { role: "assistant", content }]);
+      setAllowance(countReply(key, balance));
+    };
+
+    try {
+      await withQuestionLock(key, turn.signal, send);
     } catch {
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-          content: API_ERROR_MESSAGE,
-        },
-      ]);
+      if (pending.current === turn) {
+        setMessages(messages);
+        setInputText(trimmed);
+        setError("Unable to send your question. Please try again.");
+      }
     } finally {
-      setIsLoading(false);
-      setRemaining((prev) => prev - 1);
+      if (pending.current === turn) {
+        pending.current = null;
+        setIsLoading(false);
+      }
     }
   };
 
   const handleClose = () => {
-    const hasAskedQuestion = remaining < MAX_QUESTIONS;
-
-    if (hasAskedQuestion) {
-      const requestId =
-        requestData?.requestId ||
-        requestData?.req_id ||
-        requestData?.id ||
-        "default";
-
-      const key = `moreInfoCooldown_${requestId}`;
-
-      localStorage.setItem(
-        key,
-        JSON.stringify({
-          expiresAt: Date.now() + 30 * 60 * 1000,
-        }),
-      );
-    }
+    pending.current?.abort();
+    pending.current = null;
     onClose();
   };
 
@@ -270,6 +294,24 @@ const MoreInfoChatModal = ({
               </div>
             </div>
           ))}
+
+          {error && remaining > 0 && (
+            <div className="text-sm text-red-700">
+              <span role="alert">{error}</span>
+              {initialFailed &&
+                !messages.length &&
+                !inputText &&
+                onRetryInitial && (
+                  <button
+                    type="button"
+                    className="ml-2 underline"
+                    onClick={onRetryInitial}
+                  >
+                    Retry first answer
+                  </button>
+                )}
+            </div>
+          )}
 
           {(isInitialLoading || isLoading) && (
             <div
@@ -344,6 +386,16 @@ const MoreInfoChatModal = ({
       </div>
     </div>
   );
+};
+
+MoreInfoChatModal.propTypes = {
+  show: PropTypes.bool.isRequired,
+  onClose: PropTypes.func.isRequired,
+  requestData: PropTypes.object,
+  initialResponse: PropTypes.string,
+  initialFailed: PropTypes.bool,
+  onRetryInitial: PropTypes.func,
+  isInitialLoading: PropTypes.bool,
 };
 
 export default MoreInfoChatModal;

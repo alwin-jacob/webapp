@@ -1,5 +1,11 @@
 import "@testing-library/jest-dom";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import {
+  act,
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+} from "@testing-library/react";
 import RequestButton from "./RequestButton";
 
 const mockNavigate = jest.fn();
@@ -25,15 +31,23 @@ jest.mock("../../../services/requestServices", () => ({
   moreInformationChat: jest.fn(),
 }));
 
-jest.mock(
-  "../MoreInfoChatModal/MoreInfoChatModal",
-  () => (props) =>
-    props.show ? (
+jest.mock("../MoreInfoChatModal/MoreInfoChatModal", () => {
+  const PropTypes = require("prop-types");
+  function MockChat({ show, onClose, initialResponse }) {
+    return show ? (
       <div data-testid="chat-modal">
-        <span data-testid="initial-response">{props.initialResponse}</span>
+        <button onClick={onClose}>Close chat</button>
+        <span data-testid="initial-response">{initialResponse}</span>
       </div>
-    ) : null,
-);
+    ) : null;
+  }
+  MockChat.propTypes = {
+    show: PropTypes.bool,
+    onClose: PropTypes.func,
+    initialResponse: PropTypes.string,
+  };
+  return MockChat;
+});
 
 const {
   getEmergencyContactInfo,
@@ -202,7 +216,6 @@ describe("RequestButton", () => {
 
   it("shows error content when API call fails", async () => {
     moreInformationChat.mockRejectedValue(new Error("API error"));
-    const consoleSpy = jest.spyOn(console, "error").mockImplementation();
 
     render(
       <RequestButton
@@ -216,11 +229,105 @@ describe("RequestButton", () => {
 
     fireEvent.click(screen.getByRole("button"));
 
-    await waitFor(() => {
-      expect(consoleSpy).toHaveBeenCalled();
-    });
+    expect(
+      await screen.findByText(
+        "An error occurred. We can not fetch the answer.",
+      ),
+    ).toBeInTheDocument();
+  });
 
-    consoleSpy.mockRestore();
+  it.each(["envelope", "http"])(
+    "shows the busy message for %s",
+    async (path) => {
+      const data = { statusCode: 503, body: { code: "AI_BUSY" } };
+      if (path === "http") {
+        moreInformationChat.mockRejectedValueOnce({
+          response: { status: 503, data },
+        });
+      } else {
+        moreInformationChat.mockResolvedValueOnce(data);
+      }
+      render(
+        <RequestButton
+          isInfoRequest
+          text="AI Chat"
+          requestData={mockRequestData}
+        />,
+      );
+      fireEvent.click(screen.getByText("AI Chat"));
+      expect(await screen.findByText(/AI is busy/)).toBeInTheDocument();
+    },
+  );
+
+  it.each([
+    ["My Requests", { id: "REQ-1" }, "SID-LOGGED-IN-001"],
+    [
+      "All Requests",
+      { id: "REQ-1", requesterId: "viewer", creatorId: "owner" },
+      "owner",
+    ],
+  ])(
+    "uses the expected identity for the first reply from %s",
+    async (_, data, expectedUser) => {
+      moreInformationChat.mockResolvedValueOnce({
+        statusCode: 200,
+        body: { answer: "First reply" },
+      });
+      render(<RequestButton isInfoRequest text="AI Chat" requestData={data} />);
+      fireEvent.click(screen.getByText("AI Chat"));
+      expect(await screen.findByText("First reply")).toBeInTheDocument();
+      expect(moreInformationChat).toHaveBeenCalledWith({
+        user_id: expectedUser,
+        req_id: "REQ-1",
+        conversation_history: [],
+      });
+    },
+  );
+
+  it.each([
+    { statusCode: 200, body: { answer: "   " } },
+    { statusCode: 502, body: { answer: "Stale answer" } },
+    { statusCode: 503, body: { code: "OTHER" } },
+  ])("shows a generic error for an unusable response %j", async (response) => {
+    moreInformationChat.mockResolvedValueOnce(response);
+    render(
+      <RequestButton
+        isInfoRequest
+        text="AI Chat"
+        requestData={mockRequestData}
+      />,
+    );
+    fireEvent.click(screen.getByText("AI Chat"));
+    expect(
+      await screen.findByText(
+        "An error occurred. We can not fetch the answer.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("does not overwrite a reopened chat with an earlier failure", async () => {
+    let finishEarlier;
+    moreInformationChat
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishEarlier = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({ body: { answer: "New answer" } });
+    render(
+      <RequestButton
+        isInfoRequest
+        text="AI Chat"
+        requestData={mockRequestData}
+      />,
+    );
+    fireEvent.click(screen.getByText("AI Chat"));
+    fireEvent.click(screen.getByText("Close chat"));
+    fireEvent.click(screen.getByText("AI Chat"));
+    expect(await screen.findByText("New answer")).toBeInTheDocument();
+    await act(async () => finishEarlier({ statusCode: 502, body: {} }));
+    expect(screen.getByText("New answer")).toBeInTheDocument();
   });
 
   it("fetches emergency contact on Emergency Contact click", async () => {
